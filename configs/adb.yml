@@ -1,0 +1,87 @@
+---
+# Android Debug Bridge (ADB) honeypot for TCP port 5555.
+#
+#   ./uhp.py -j configs/adb.yml 5555
+#
+# Completes the ADB handshake without authentication, accepts any "shell:" or
+# "exec:" stream, logs the command in the "adb_command" field, and closes the
+# stream without producing any output.  Nothing else (sync, push, install,
+# forwarding) is emulated.
+#
+# ADB is a binary protocol, so this config needs UHP's "binary" mode: input is
+# read in chunks rather than lines, and strings are sent as latin-1 so the
+# \xNN escapes below become the exact bytes on the wire.
+#
+# Packet layout (little endian), 24-byte header followed by an optional payload:
+#   command  4 bytes  ASCII, e.g. CNXN, OPEN, OKAY, CLSE, AUTH
+#   arg0     4 bytes
+#   arg1     4 bytes
+#   length   4 bytes  payload length
+#   checksum 4 bytes  sum of the payload bytes, modulo 2^32
+#   magic    4 bytes  command XOR 0xffffffff (CNXN -> bc b1 a7 b1)
+#
+# The client's OPEN header carries its stream id in arg0.  The OPEN rules
+# capture those 4 bytes and echo them back as arg1 of the OKAY and CLSE
+# replies, with our own stream id (1) in arg0.  The stream is closed as soon as
+# the OPEN header arrives, so the client may send the "shell:<command>" payload
+# in the same read or in a following one.  Payload-only reads are logged and
+# not answered.
+#
+# Output strings pass through str.format(), so they must not contain the bytes
+# 0x7b or 0x7d ("{" and "}") apart from the {match[N]} placeholders.
+#
+# The CNXN reply below is: version 0x01000001, maxdata 0x00040000, payload
+# length 128, checksum 0x2eba, followed by the device banner.
+binary: true
+states:
+  _START:
+  # CNXN, OPEN header and payload pipelined in one read.
+  - pattern: '^CNXN[\s\S]*?OPEN([\s\S]{4})[\s\S]{16}(?:shell|exec)(?:,[^:\x00]*)?:([^\x00]*)'
+    match_case: true
+    fields:
+      adb_command: "{match[1]}"
+    output: "\
+      \x43\x4e\x58\x4e\x01\x00\x00\x01\x00\x00\x04\x00\x80\x00\x00\x00\xba\x2e\x00\x00\xbc\xb1\xa7\xb1\
+      device::ro.product.name=sdk_gphone_x86_64;ro.product.model=Android SDK built for x86;ro.product.device=generic_x86;features=cmd\x00\
+      \x4f\x4b\x41\x59\x01\x00\x00\x00{match[0]}\x00\x00\x00\x00\x00\x00\x00\x00\xb0\xb4\xbe\xa6\
+      \x43\x4c\x53\x45\x01\x00\x00\x00{match[0]}\x00\x00\x00\x00\x00\x00\x00\x00\xbc\xb3\xac\xba"
+
+  # OPEN header followed directly by a "shell:<command>" or "exec:<command>"
+  # payload in the same read.  Modern adb clients may send
+  # "shell,v2,<options>:<command>".
+  - pattern: '^OPEN([\s\S]{4})[\s\S]{16}(?:shell|exec)(?:,[^:\x00]*)?:([^\x00]*)'
+    match_case: true
+    fields:
+      adb_command: "{match[1]}"
+    output: "\
+      \x4f\x4b\x41\x59\x01\x00\x00\x00{match[0]}\x00\x00\x00\x00\x00\x00\x00\x00\xb0\xb4\xbe\xa6\
+      \x43\x4c\x53\x45\x01\x00\x00\x00{match[0]}\x00\x00\x00\x00\x00\x00\x00\x00\xbc\xb3\xac\xba"
+
+  # OPEN header alone.  The payload will follow in the next read.
+  - pattern: '^OPEN([\s\S]{4})[\s\S]{16}\Z'
+    match_case: true
+    output: "\
+      \x4f\x4b\x41\x59\x01\x00\x00\x00{match[0]}\x00\x00\x00\x00\x00\x00\x00\x00\xb0\xb4\xbe\xa6\
+      \x43\x4c\x53\x45\x01\x00\x00\x00{match[0]}\x00\x00\x00\x00\x00\x00\x00\x00\xbc\xb3\xac\xba"
+
+  # Connection request.  Reply with a CNXN announcing a device with no
+  # authentication required.  The "shell_v2" feature is left out on purpose so
+  # clients use the plain "shell:" service.
+  - pattern: '^CNXN'
+    match_case: true
+    output: "\
+      \x43\x4e\x58\x4e\x01\x00\x00\x01\x00\x00\x04\x00\x80\x00\x00\x00\xba\x2e\x00\x00\xbc\xb1\xa7\xb1\
+      device::ro.product.name=sdk_gphone_x86_64;ro.product.model=Android SDK built for x86;ro.product.device=generic_x86;features=cmd\x00"
+
+  # Any other read containing a shell or exec service string, for example the
+  # payload of an OPEN whose header arrived in an earlier read.  Logged only.
+  - pattern: '(?:shell|exec)(?:,[^:\x00]*)?:([^\x00]*)'
+    match_case: true
+    fields:
+      adb_command: "{match[0]}"
+
+  # Authentication attempts are logged but not answered.
+  - pattern: '^AUTH'
+    match_case: true
+    tags:
+    - adb_auth
