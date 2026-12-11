@@ -131,6 +131,7 @@ Additional elements (see Dynamic Output and Advanced Configuration below):
 * tags - (rule/global) An array of tags to add to the log
 * fields - (rule/global) A dictionary of keys and values to add to the log
 * datefmt - (rule/global) a strftime() string to format the {date} output
+* binary - (global) Treat input and output as raw bytes instead of text lines (see Binary Protocols below)
 
 ## Dynamic Output
 If a transition rule pattern contains groupings, matches can be used in output.
@@ -357,6 +358,23 @@ override built in fields.  For example, this hides your honeypot's ip address:
     }
 }
 ```
+## Binary Protocols
+UHP is line-based by default: it waits for a newline, decodes input as UTF-8
+and skips lines that are not valid UTF-8.  Set `binary: true` in the config to
+handle protocols that are not line-based text.  In binary mode:
+* Input is read in chunks as it arrives, with no need for a newline, and is
+  passed to the rules without stripping whitespace.  A client may split one
+  message across several reads or send several messages in one read, so write
+  patterns that don't depend on chunk boundaries.
+* Input and output are treated as latin-1, so every byte value survives.  In a
+  YAML double-quoted string, `\xNN` writes the byte `NN`.  In a pattern,
+  `[\s\S]` matches any byte, including newlines.
+* Output must only contain characters U+0000 to U+00FF.
+* Output still goes through `str.format()`, so avoid the bytes `{` (0x7b) and
+  `}` (0x7d) except as `{match[N]}` placeholders.
+* Log messages hold the raw input, so non-printable bytes appear as `\uXXXX`
+  escapes in the JSON.
+
 ## Auto Config Generation
 Using the -a flag, UHP can automatically generate new state machines
 based on client input.  Each line supplied by the client creates a new state,

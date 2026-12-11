@@ -200,6 +200,12 @@ class UniversalHoneyPot():
             raise RuntimeError("No _START state defined in config")
         for state in states:
             for rule in states[state]:
+                # Binary mode sends output as latin-1, so reject anything else
+                if config.get('binary') and isinstance(rule.get('output'), str):
+                    try:
+                        rule['output'].encode('latin-1')
+                    except UnicodeEncodeError:
+                        raise RuntimeError("Binary mode output must only contain characters U+0000 to U+00FF")
                 if "tags" in rule and not isinstance(rule['tags'], list):
                     raise RuntimeError("Tags should be an array of strings")
                 if "next" in rule and rule['next'] != "_END" and rule['next'] not in states:
@@ -261,7 +267,7 @@ class ConfigGenerator():
 ###################
 
 class ThreadedTCPRequestHandler(socketserver.StreamRequestHandler):
-    def write_to_client(self, string_or_filehandle, tags=[], fields={}):
+    def write_to_client(self, string_or_filehandle, tags=[], fields={}, encoding='utf8'):
         """
         @summary: write a string or the contents of a file handle back to the
                   client use tarpitting to slow the output down if using -T
@@ -271,7 +277,7 @@ class ThreadedTCPRequestHandler(socketserver.StreamRequestHandler):
             fh = string_or_filehandle
             log_entry = "contents of " + fh.name
         else:
-            fh = io.BytesIO(bytes(string_or_filehandle, 'utf8'))
+            fh = io.BytesIO(bytes(string_or_filehandle, encoding))
 
         data = fh.read(self.server.tarpit_bytes)
         try:
@@ -291,6 +297,17 @@ class ThreadedTCPRequestHandler(socketserver.StreamRequestHandler):
             else:
                 self.log("noop", "", tags, fields)
 
+
+    def read_chunks(self):
+        """
+        @summary: Yield whatever bytes the client has sent, as soon as they
+                  arrive, without waiting for a newline.  Used in binary mode.
+        """
+        while True:
+            data = self.rfile.read1(65536)
+            if not data:
+                break
+            yield data
 
     def handle(self):
         """
@@ -312,6 +329,12 @@ class ThreadedTCPRequestHandler(socketserver.StreamRequestHandler):
         # logging entire sessions instead of individual lines.
         self.session_send = ""
         self.session_recv = ""
+        # Binary mode ("binary: true" in the config) is for protocols that
+        # aren't line-based text.  Input is read in chunks as it arrives, and
+        # both input and output are treated as latin-1 so every byte value
+        # survives the round trip.
+        self.binary   = bool(self.server.config.get('binary'))
+        self.encoding = 'latin-1' if self.binary else 'utf8'
         # Initialize the state machine
         self.machine = UniversalHoneyPot(self.server.config)
         self.log("connect")
@@ -329,18 +352,19 @@ class ThreadedTCPRequestHandler(socketserver.StreamRequestHandler):
             else:
                 date = str(dt)
             banner = self.machine.banner.format(**{ 'date' : date })
-            self.write_to_client(banner, self.machine.tags, self.machine.fields)
+            self.write_to_client(banner, self.machine.tags, self.machine.fields,
+                                 self.encoding)
 
         # Keep track of bytes received so we can truncate if -m is set
         bytes_remaining = self.server.max_bytes
 
         # Loop as long as there's input
         try:
-            for line in self.rfile:
+            for line in (self.read_chunks() if self.binary else self.rfile):
                 if not line:
                     break
                 try:
-                    line = line.decode('utf8')
+                    line = line.decode(self.encoding)
                 except:
                     continue
 
@@ -356,11 +380,13 @@ class ThreadedTCPRequestHandler(socketserver.StreamRequestHandler):
                 
                 # Run the machine on the input, and return the output to the
                 # client
-                output, tags, fields = self.machine.run(line.rstrip())
+                # Binary input is passed to the machine untouched
+                output, tags, fields = self.machine.run(
+                    line if self.binary else line.rstrip())
                 self.log("recv", line, tags, fields)
                 # Did the machine produce output to send back to the client?
                 # Is it a file handle?
-                self.write_to_client(output, tags, fields)
+                self.write_to_client(output, tags, fields, self.encoding)
 
                 # Advance the config generator if needed
                 if self.server.auto_machine_dir and "am_ignore" not in tags:
