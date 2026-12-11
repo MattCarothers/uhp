@@ -89,9 +89,10 @@ class UniversalHoneyPot():
         else:
             self.tags = []
 
-        # Do we have any custom fields?
+        # Do we have any custom fields?  Copy them so fields set by rules
+        # during one session don't leak into the config or other sessions.
         if "fields" in config:
-            self.fields = config['fields']
+            self.fields = dict(config['fields'])
         else:
             self.fields = {}
 
